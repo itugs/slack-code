@@ -1,10 +1,11 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { toolDefinitions, executeTool } from "./tools.js";
 import { getSession } from "./session.js";
+import type { SlackStreamer } from "./stream.js";
 
 const client = new Anthropic();
 const MODEL = process.env.CLAUDE_MODEL || "claude-sonnet-4-20250514";
-const MAX_TURNS = 20; // prevent infinite tool loops
+const MAX_TURNS = 20;
 
 const SYSTEM_PROMPT = `You are a coding assistant running on the user's machine via Slack.
 You have access to the filesystem and can execute shell commands.
@@ -24,15 +25,15 @@ export interface ToolExecution {
   output: string;
 }
 
-export interface ClaudeResult {
-  text: string;
-  toolExecutions: ToolExecution[];
-}
-
-export async function chat(
+/**
+ * Stream a conversation turn. Text deltas are pushed to the SlackStreamer
+ * in real time. Tool calls are executed between streaming rounds.
+ */
+export async function chatStream(
   threadTs: string,
-  userMessage: string
-): Promise<ClaudeResult> {
+  userMessage: string,
+  streamer: SlackStreamer
+): Promise<ToolExecution[]> {
   const session = getSession(threadTs);
   const toolExecutions: ToolExecution[] = [];
 
@@ -41,7 +42,6 @@ export async function chat(
     content: `[cwd: ${session.cwd}]\n${userMessage}`,
   });
 
-  // Trim history to last 40 messages to stay within context
   if (session.messages.length > 40) {
     session.messages = session.messages.slice(-40);
   }
@@ -51,7 +51,7 @@ export async function chat(
   while (turns < MAX_TURNS) {
     turns++;
 
-    const response = await client.messages.create({
+    const stream = client.messages.stream({
       model: MODEL,
       max_tokens: 4096,
       system: SYSTEM_PROMPT,
@@ -59,55 +59,64 @@ export async function chat(
       messages: session.messages,
     });
 
-    // Collect text and tool use blocks
-    const textParts: string[] = [];
-    const toolUseBlocks: Anthropic.ContentBlockParam[] = [];
+    // Use the built-in 'text' event for streaming deltas
+    stream.on("text", async (textDelta: string) => {
+      await streamer.append(textDelta);
+    });
+
+    const finalMessage = await stream.finalMessage();
+
+    // Save to history
+    session.messages.push({
+      role: "assistant",
+      content: finalMessage.content as Anthropic.ContentBlockParam[],
+    });
+
+    // Execute tools if any
     const toolResults: Anthropic.ToolResultBlockParam[] = [];
 
-    for (const block of response.content) {
-      if (block.type === "text") {
-        textParts.push(block.text);
-      } else if (block.type === "tool_use") {
-        toolUseBlocks.push(block);
+    for (const block of finalMessage.content) {
+      if (block.type === "tool_use") {
+        const input = block.input as Record<string, string>;
+        const toolLabel =
+          block.name === "bash"
+            ? input.command
+            : `${block.name}(${input.path || ""})`;
 
-        const output = await executeTool(
-          block.name,
-          block.input as Record<string, string>,
-          session.cwd
-        );
-        toolExecutions.push({
-          tool: block.name,
-          input: block.input as Record<string, string>,
-          output,
-        });
+        await streamer.postStatus(`🔧 \`${toolLabel}\``);
+
+        const output = await executeTool(block.name, input, session.cwd);
+
+        toolExecutions.push({ tool: block.name, input, output });
+
+        // Stream a snippet of the tool output
+        const preview =
+          output.length > 500
+            ? output.slice(0, 500) + "\n... (truncated)"
+            : output;
+        await streamer.append(`\n\`\`\`\n${preview}\n\`\`\`\n`);
+
         toolResults.push({
           type: "tool_result",
           tool_use_id: block.id,
-          content: output.slice(0, 50_000), // cap tool output
+          content: output.slice(0, 50_000),
         });
       }
     }
 
-    // Add assistant response to history
-    session.messages.push({
-      role: "assistant",
-      content: response.content as Anthropic.ContentBlockParam[],
-    });
-
-    // If no tool use, we're done
-    if (response.stop_reason === "end_turn" || toolResults.length === 0) {
-      return { text: textParts.join("\n"), toolExecutions };
+    if (
+      finalMessage.stop_reason === "end_turn" ||
+      toolResults.length === 0
+    ) {
+      return toolExecutions;
     }
 
-    // Add tool results and continue
-    session.messages.push({
-      role: "user",
-      content: toolResults,
-    });
+    // Continue with tool results
+    session.messages.push({ role: "user", content: toolResults });
   }
 
-  return {
-    text: "⚠️ Max tool execution turns reached. Please continue with a follow-up message.",
-    toolExecutions,
-  };
+  await streamer.append(
+    "\n⚠️ Max tool turns reached. Send a follow-up to continue."
+  );
+  return toolExecutions;
 }
